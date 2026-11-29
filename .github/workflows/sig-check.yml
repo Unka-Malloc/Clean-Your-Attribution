@@ -61,12 +61,21 @@ jobs:
               echo "range=${{ github.event.merge_group.base_sha }}..${{ github.event.merge_group.head_sha }}" >> "$GITHUB_OUTPUT"
               ;;
             push)
-              # A zero `before` means a new ref: everything reachable from
-              # the pushed head is new, so scan it.
-              if [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ]; then
+              BEFORE="${{ github.event.before }}"
+              SHA="${{ github.sha }}"
+              FORCED="${{ github.event.forced }}"
+              # A zero `before` means a new ref. A forced push, an
+              # unreachable `before`, or a `before` that is not an ancestor
+              # of the pushed head means the server-side range is not a
+              # fast-forward range; scan everything reachable from HEAD
+              # rather than letting `git log` fail on rewritten history.
+              if [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || \
+                [ "$FORCED" = "true" ] || \
+                ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null || \
+                ! git merge-base --is-ancestor "$BEFORE" "$SHA" 2>/dev/null; then
                 echo "range=HEAD" >> "$GITHUB_OUTPUT"
               else
-                echo "range=${{ github.event.before }}..${{ github.sha }}" >> "$GITHUB_OUTPUT"
+                echo "range=${BEFORE}..${SHA}" >> "$GITHUB_OUTPUT"
               fi
               ;;
             *)
