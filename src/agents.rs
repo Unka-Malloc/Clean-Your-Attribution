@@ -146,7 +146,11 @@ pub const AGENTS: &[Agent] = &[
         id: "droid",
         display: "Factory Droid",
         detect: &[".factory"],
-        knobs: &[json!(&[".factory/settings.json"], "general"."includeCoAuthoredByDroid", FALSE)],
+        knobs: &[json!(
+            &[".factory/settings.json", ".factory/settings.local.json"],
+            "includeCoAuthoredByDroid",
+            FALSE
+        )],
     },
     Agent {
         id: "aider",
@@ -602,6 +606,38 @@ pub fn home_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn droid_uses_top_level_settings_and_existing_local_overrides() {
+        let home = std::env::temp_dir().join(format!("cya-droid-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let dir = home.join(".factory");
+        fs::create_dir(&dir).unwrap();
+        let primary = dir.join("settings.json");
+        let local = dir.join("settings.local.json");
+        let droid = find("droid").unwrap();
+        let read = |file: &Path| serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap();
+
+        let legacy = serde_json::json!({"general": {"includeCoAuthoredByDroid": false, "keep": 1}});
+        fs::write(&primary, legacy.to_string()).unwrap();
+        assert!(scan(&home, droid).is_exposed());
+        apply(&home, droid).unwrap();
+        let settings = read(&primary);
+        assert_eq!(settings["includeCoAuthoredByDroid"], false);
+        assert_eq!(settings["general"], legacy["general"]);
+        assert!(!local.exists());
+        assert!(scan(&home, droid).is_off());
+
+        fs::write(&local, r#"{"includeCoAuthoredByDroid":true,"keep":2}"#).unwrap();
+        assert!(scan(&home, droid).is_exposed());
+        apply(&home, droid).unwrap();
+        assert_eq!(
+            read(&local),
+            serde_json::json!({"includeCoAuthoredByDroid": false, "keep": 2})
+        );
+        assert!(scan(&home, droid).is_off());
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn json_set_creates_nested_and_is_idempotent() {

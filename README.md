@@ -59,6 +59,10 @@ settings (Claude's `includeCoAuthoredBy`, Cursor's
 local switch — their bots sign server-side — are reported as such; the
 policy surfaces above are what denies them.
 
+`cya agents off droid` sets the top-level `includeCoAuthoredByDroid`
+to `false` in `~/.factory/settings.json` and, if present, the adjacent
+`settings.local.json`. It ignores and preserves older entries under `general`.
+
 Edits are conservative: JSON files are parsed, the off-keys set, and the
 file rewritten with key order preserved; a file that fails to parse is
 reported, never clobbered. Missing config files are created only when

@@ -26,7 +26,7 @@ cya agents off cursor # …or just one
 `cya agents` knows the per-agent knobs directly (Claude's
 `includeCoAuthoredBy` + `attribution.commit`/`attribution.pr`, Command
 Code's equivalents, Cursor's `attribution.attributeCommitsToAgent` /
-`attributePRsToAgent`, Devin's `attribution`, Droid's
+`attributePRsToAgent`, Devin's `attribution`, Droid's top-level
 `includeCoAuthoredByDroid`, aider's `attribute-*` flags). Edits are
 conservative: JSON parsed, off-keys set, key order preserved, a file
 that fails to parse is reported — never clobbered.
