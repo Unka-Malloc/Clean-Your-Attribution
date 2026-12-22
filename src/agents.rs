@@ -15,7 +15,9 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The value a knob must hold for attribution to be off.
 #[derive(Clone, PartialEq)]
@@ -146,7 +148,11 @@ pub const AGENTS: &[Agent] = &[
         id: "droid",
         display: "Factory Droid",
         detect: &[".factory"],
-        knobs: &[json!(&[".factory/settings.json"], "general"."includeCoAuthoredByDroid", FALSE)],
+        knobs: &[json!(
+            &[".factory/settings.json", ".factory/settings.local.json"],
+            "includeCoAuthoredByDroid",
+            FALSE
+        )],
     },
     Agent {
         id: "aider",
@@ -314,10 +320,19 @@ fn json_get<'a>(mut v: &'a Value, path: &[&str]) -> Option<&'a Value> {
     Some(v)
 }
 
+fn read_config(file: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(file) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
+    }
+}
+
 fn file_state_json(home: &Path, rel: &str, path: &[&str], off: &Off) -> State {
-    let text = match fs::read_to_string(at(home, rel)) {
-        Err(_) => return State::NoFile,
-        Ok(t) => t,
+    let text = match read_config(&at(home, rel)) {
+        Err(_) => return State::Unparseable,
+        Ok(None) => return State::NoFile,
+        Ok(Some(t)) => t,
     };
     match serde_json::from_str::<Value>(&text) {
         Err(_) => State::Unparseable,
@@ -344,9 +359,10 @@ pub fn probe(home: &Path, knob: &Knob) -> Vec<Probe> {
         Knob::Yaml { file, key, off } => vec![Probe {
             rel: file,
             primary: true,
-            state: match fs::read_to_string(at(home, file)) {
-                Err(_) => State::NoFile,
-                Ok(text) => match yaml_key(&text, key) {
+            state: match read_config(&at(home, file)) {
+                Err(_) => State::Unparseable,
+                Ok(None) => State::NoFile,
+                Ok(Some(text)) => match yaml_key(&text, key) {
                     YamlValue::Absent => State::Absent,
                     YamlValue::Scalar(v) if v == off.to_string() => State::Off,
                     YamlValue::Scalar(v) => State::On(v),
@@ -459,17 +475,39 @@ fn write_atomic(file: &Path, text: &str) -> Result<()> {
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = file.with_extension("tmp");
-    fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    if let Ok(meta) = fs::metadata(file) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(
-            &tmp,
-            std::fs::Permissions::from_mode(meta.permissions().mode()),
-        );
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    fs::rename(&tmp, file).with_context(|| format!("rename onto {}", file.display()))
+    let (tmp, mut output) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = file.with_file_name(format!(".cya-{}-{id}.tmp", std::process::id()));
+        match options.open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", tmp.display())),
+        }
+    };
+    let result = (|| -> std::io::Result<()> {
+        output.write_all(text.as_bytes())?;
+        #[cfg(unix)]
+        match fs::metadata(file) {
+            Ok(meta) => output.set_permissions(meta.permissions())?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        output.sync_all()?;
+        drop(output);
+        fs::rename(&tmp, file)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result.with_context(|| format!("write {}", file.display()))
 }
 
 enum YamlValue {
@@ -531,57 +569,48 @@ fn yaml_set(text: &str, key: &str, off: bool) -> (String, bool) {
     (out, changed)
 }
 
-/// Apply one agent's knobs. JSON files are read once per file across all
-/// that file's knobs, then rewritten once. Returns per-(knob,file)
-/// outcomes for reporting.
+/// Apply one agent's knobs, returning per-(knob,file) outcomes.
 pub fn apply(home: &Path, agent: &'static Agent) -> Result<Vec<(String, PathBuf, Applied)>> {
     let mut out = Vec::new();
     for knob in agent.knobs {
         match knob {
             Knob::Json { files, path, off } => {
                 for (i, rel) in files.iter().enumerate() {
-                    let state = file_state_json(home, rel, path, off);
                     let file = at(home, rel);
-                    let applied = match state {
-                        State::Off => Applied::Written(false),
-                        State::Unparseable => Applied::Unparseable,
-                        State::NoFile if i > 0 => Applied::Absent,
-                        State::On(_) | State::Absent | State::NoFile => {
-                            let mut v: Value = match fs::read_to_string(&file) {
-                                Ok(text) => serde_json::from_str(&text)
-                                    .with_context(|| format!("parse {}", file.display()))?,
-                                Err(_) => Value::Object(Default::default()),
-                            };
-                            if json_set(&mut v, path, &off.value()) {
-                                let text = format!("{}\n", serde_json::to_string_pretty(&v)?);
-                                write_atomic(&file, &text)?;
-                                Applied::Written(true)
-                            } else {
-                                Applied::Written(false)
+                    let mut v: Value = match read_config(&file)? {
+                        Some(text) => match serde_json::from_str(&text) {
+                            Ok(value) => value,
+                            Err(_) => {
+                                out.push((knob.label(), file, Applied::Unparseable));
+                                continue;
                             }
+                        },
+                        None if i > 0 => {
+                            out.push((knob.label(), file, Applied::Absent));
+                            continue;
                         }
+                        None => Value::Object(Default::default()),
                     };
-                    out.push((knob.label(), file, applied));
+                    let changed = json_set(&mut v, path, &off.value());
+                    if changed {
+                        let text = format!("{}\n", serde_json::to_string_pretty(&v)?);
+                        write_atomic(&file, &text)?;
+                    }
+                    out.push((knob.label(), file, Applied::Written(changed)));
                 }
             }
             Knob::Yaml { file, key, off } => {
                 let path = at(home, file);
-                let applied = match fs::read_to_string(&path) {
-                    Err(_) => {
-                        let (text, _) = yaml_set("", key, *off);
-                        write_atomic(&path, &text)?;
-                        Applied::Written(true)
-                    }
-                    Ok(text) => match yaml_key(&text, key) {
-                        YamlValue::Scalar(v) if v == off.to_string() => Applied::Written(false),
-                        _ => {
-                            let (new, changed) = yaml_set(&text, key, *off);
-                            if changed {
-                                write_atomic(&path, &new)?;
-                            }
-                            Applied::Written(changed)
+                let text = read_config(&path)?.unwrap_or_default();
+                let applied = match yaml_key(&text, key) {
+                    YamlValue::Scalar(v) if v == off.to_string() => Applied::Written(false),
+                    _ => {
+                        let (new, changed) = yaml_set(&text, key, *off);
+                        if changed {
+                            write_atomic(&path, &new)?;
                         }
-                    },
+                        Applied::Written(changed)
+                    }
                 };
                 out.push((knob.label(), path, applied));
             }
@@ -602,6 +631,86 @@ pub fn home_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_errors_never_replace_configuration() {
+        let home = std::env::temp_dir().join(format!("cya-read-{}", std::process::id()));
+        fs::create_dir_all(home.join(".factory")).unwrap();
+        for (id, rel) in [
+            ("droid", ".factory/settings.json"),
+            ("droid", ".factory/settings.local.json"),
+            ("aider", ".aider.conf.yml"),
+        ] {
+            let path = home.join(rel);
+            let agent = find(id).unwrap();
+            let original = b"private\xff";
+            fs::write(&path, original).unwrap();
+            assert!(apply(&home, agent).is_err());
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert!(scan(&home, agent).is_exposed());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::write(&path, "{}").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+                if fs::read(&path).is_err() {
+                    assert!(apply(&home, agent).is_err());
+                }
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                assert_eq!(fs::read(&path).unwrap(), b"{}");
+            }
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn atomic_writes_preserve_siblings_and_clean_up_after_failure() {
+        let home = std::env::temp_dir().join(format!("cya-write-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let file = home.join("settings.json");
+        let sibling = file.with_extension("tmp");
+        fs::write(&sibling, "keep").unwrap();
+        write_atomic(&file, "first").unwrap();
+        assert_eq!(fs::read_to_string(&sibling).unwrap(), "keep");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(write_atomic(&file, "second").is_err());
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 2);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn droid_uses_top_level_settings_and_existing_local_overrides() {
+        let home = std::env::temp_dir().join(format!("cya-droid-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let dir = home.join(".factory");
+        fs::create_dir(&dir).unwrap();
+        let primary = dir.join("settings.json");
+        let local = dir.join("settings.local.json");
+        let droid = find("droid").unwrap();
+        let read = |file: &Path| serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap();
+
+        let legacy = serde_json::json!({"general": {"includeCoAuthoredByDroid": false, "keep": 1}});
+        fs::write(&primary, legacy.to_string()).unwrap();
+        assert!(scan(&home, droid).is_exposed());
+        apply(&home, droid).unwrap();
+        let settings = read(&primary);
+        assert_eq!(settings["includeCoAuthoredByDroid"], false);
+        assert_eq!(settings["general"], legacy["general"]);
+        assert!(!local.exists());
+        assert!(scan(&home, droid).is_off());
+
+        fs::write(&local, r#"{"includeCoAuthoredByDroid":true,"keep":2}"#).unwrap();
+        assert!(scan(&home, droid).is_exposed());
+        apply(&home, droid).unwrap();
+        assert_eq!(
+            read(&local),
+            serde_json::json!({"includeCoAuthoredByDroid": false, "keep": 2})
+        );
+        assert!(scan(&home, droid).is_off());
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn json_set_creates_nested_and_is_idempotent() {
