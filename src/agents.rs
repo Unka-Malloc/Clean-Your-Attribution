@@ -652,7 +652,7 @@ mod tests {
             {
                 use std::os::unix::fs::PermissionsExt;
                 fs::write(&path, "{}").unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
                 if fs::read(&path).is_err() {
                     assert!(apply(&home, agent).is_err());
                 }
