@@ -20,7 +20,6 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const HOOK_MARKER: &str = "# clean-your-attribution";
-const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 
 fn git(args: &[&str]) -> Result<String> {
     let out = Command::new("git")
@@ -144,8 +143,70 @@ fn commit_findings(c: &Commit, policy: &Policy) -> Findings {
     f
 }
 
+enum ScanMode {
+    Message,
+    PrePush,
+    Commits(String),
+}
+
+fn parse_scan(argv: &[String]) -> Result<ScanMode> {
+    let mut iter = argv.iter();
+    let mut repo = None;
+    let mut mode = None;
+    while let Some(arg) = iter.next() {
+        let mut value = || {
+            iter.next()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                .with_context(|| format!("missing {arg} value"))
+        };
+        let selected = match arg.as_str() {
+            "--repo" | "-C" => {
+                anyhow::ensure!(repo.is_none(), "duplicate repository");
+                repo = Some(value()?);
+                continue;
+            }
+            "--policy-url" => {
+                value()?;
+                continue;
+            }
+            "--stdin" => ScanMode::Message,
+            "--pre-push" => ScanMode::PrePush,
+            "--head" => ScanMode::Commits("HEAD^!".into()),
+            "--range" => ScanMode::Commits(value()?.clone()),
+            other if !other.starts_with('-') && !other.is_empty() => {
+                ScanMode::Commits(other.into())
+            }
+            _ => anyhow::bail!("unknown scan option: {arg}. See cya scan --help"),
+        };
+        anyhow::ensure!(
+            mode.is_none(),
+            "choose one range, --head, --stdin or --pre-push"
+        );
+        mode = Some(selected);
+    }
+    if let Some(path) = repo {
+        anyhow::ensure!(
+            !["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
+                .iter()
+                .any(|key| env::var_os(key).is_some()),
+            "explicit repository conflicts with Git environment"
+        );
+        env::set_current_dir(path).context("cannot open chosen repository")?;
+    }
+    if matches!(mode, Some(ScanMode::Message)) && repo.is_none() {
+        eprintln!("cya: input=commit-message");
+        return Ok(ScanMode::Message);
+    }
+    let root = try_git(&["rev-parse", "--show-toplevel"])
+        .or_else(|| try_git(&["rev-parse", "--absolute-git-dir"]))
+        .context("not in a repository")?;
+    eprintln!("cya: repo={root}");
+    Ok(mode.unwrap_or_else(|| ScanMode::Commits(default_range())))
+}
+
 fn cmd_scan(argv: &[String], policy: &Policy) -> Result<i32> {
-    if has_flag(argv, "--stdin") {
+    let mode = parse_scan(argv)?;
+    if matches!(mode, ScanMode::Message) {
         let mut buf = String::new();
         std::io::stdin().read_to_string(&mut buf)?;
         let hits = report("stdin", &message_findings(&buf, policy));
@@ -162,26 +223,42 @@ fn cmd_scan(argv: &[String], policy: &Policy) -> Result<i32> {
         );
         return Ok(if hits > 0 { 1 } else { 0 });
     }
-    if has_flag(argv, "--pre-push") {
+    if matches!(mode, ScanMode::PrePush) {
         let mut buf = String::new();
         std::io::stdin().read_to_string(&mut buf)?;
         let mut hits = 0;
         for line in buf.lines() {
             let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() < 4 {
+            let [local_ref, local_sha, remote_ref, remote_sha] = cols.as_slice() else {
+                anyhow::bail!("malformed pre-push record");
+            };
+            let (local_sha, remote_sha) = (*local_sha, *remote_sha);
+            anyhow::ensure!(
+                [local_sha, remote_sha]
+                    .iter()
+                    .all(|oid| matches!(oid.len(), 40 | 64)
+                        && oid.bytes().all(|c| c.is_ascii_hexdigit())),
+                "invalid pre-push object ID"
+            );
+            if local_sha.trim_matches('0').is_empty() {
                 continue;
             }
-            let (local_ref, local_sha, remote_sha) = (cols[0], cols[1], cols[3]);
-            let range = if remote_sha != ZERO_SHA {
-                format!("{remote_sha}..{local_sha}")
+            let base = if remote_sha.trim_matches('0').is_empty() {
+                try_git(&["merge-base", local_sha, "origin/HEAD"])
             } else {
-                let base = try_git(&["merge-base", local_sha, "origin/HEAD"])
-                    .unwrap_or_else(|| "HEAD".into());
-                format!("{base}..{local_sha}")
+                try_git(&[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{remote_sha}^{{commit}}"),
+                ])
             };
-            let commits = commits_in_range(&range)
-                .or_else(|_| commits_in_range(local_sha))
-                .unwrap_or_default();
+            let range = base.map_or_else(
+                || local_sha.to_owned(),
+                |base| format!("{base}..{local_sha}"),
+            );
+            eprintln!("cya: target={remote_ref} range={range}");
+            let commits = commits_in_range(&range)?;
             for c in &commits {
                 hits += report(
                     &format!("{local_ref} {}", &c.sha[..c.sha.len().min(10)]),
@@ -202,7 +279,10 @@ fn cmd_scan(argv: &[String], policy: &Policy) -> Result<i32> {
         );
         return Ok(if hits > 0 { 1 } else { 0 });
     }
-    let range = flag_value(argv, "--range").unwrap_or_else(default_range);
+    let ScanMode::Commits(range) = mode else {
+        anyhow::bail!("expected a commit range")
+    };
+    eprintln!("cya: range={range}");
     let commits = commits_in_range(&range)?;
     let mut hits = 0;
     for c in &commits {
@@ -715,7 +795,10 @@ fn flag_value(argv: &[String], name: &str) -> Option<String> {
 
 const USAGE: &str = "cya — clean your attribution
 
-  cya scan [--range A..B | --stdin | --pre-push]   find denied attribution
+  cya scan [-C DIR | --repo DIR] [--range A..B | A..B | --head | --stdin | --pre-push]
+              default: upstream..HEAD, then origin/HEAD..HEAD or HEAD history
+              --head checks just HEAD; --stdin reads one commit message
+              --pre-push reads the Git hook's ref records
   cya strip                                      stdin → stdout, trailers removed
   cya strip-file [--check-identity] PATH         rewrite a commit message file (and optionally deny agent author/committer)
   cya clean [--head | --range A..B]              rewrite the range, stripping trailers and reassigning agent authors to git user
@@ -733,7 +816,17 @@ Policy: --policy-url URL or CYA_POLICY_URL, else the compiled-in policy.
 ";
 
 fn main() {
-    let argv: Vec<String> = env::args().skip(1).collect();
+    let mut argv: Vec<String> = env::args().skip(1).collect();
+    if argv.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        print!("{USAGE}");
+        return;
+    }
+    if matches!(argv.as_slice(), [flag,_,cmd,..] if matches!(flag.as_str(),"-C"|"--repo") && cmd=="scan")
+    {
+        if let Some(prefix) = argv.get_mut(..3) {
+            prefix.rotate_right(1);
+        }
+    }
     let command = argv.first().map(String::as_str).unwrap_or("");
     let rest = argv.get(1..).unwrap_or(&[]);
     let code = if command == "hook" {

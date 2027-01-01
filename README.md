@@ -29,6 +29,9 @@ cargo build --release --bins          # produces target/release/cya
 cargo install --path . --bin cya      # or install it
 
 cya scan                              # scan the commits you are about to push
+cya scan --repo "$DIR"       # use another checkout without changing the shell directory
+cya scan --head              # only HEAD
+cya scan main..HEAD          # shorthand for --range
 cya scan --range main..HEAD           # or an explicit range
 cya clean                             # rewrite the outgoing range (strip trailers, reassign agent authors to git user)
 cya clean --head                      # rewrite only HEAD (preserves unstaged working-tree edits)

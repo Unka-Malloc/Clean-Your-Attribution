@@ -293,3 +293,17 @@ fn hook_installs_commit_msg_with_check_identity_and_blocks_agent_commit() {
     assert!(log.starts_with("Dana Dev|dana@example.com|"), "log: {log}");
     assert!(!log.contains("noreply@anthropic.com"), "log: {log}");
 }
+
+#[test]
+fn scan_help_and_invalid_arguments_do_not_scan() {
+    let (code, out, err) = cya(&["scan", "--help"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("--repo") && err.is_empty());
+    for args in [
+        &["scan", "--unknown"][..],
+        &["scan", "--range"],
+        &["scan", "--stdin", "--head"],
+    ] {
+        assert_eq!(cya(args).0, 2);
+    }
+}

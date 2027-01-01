@@ -56,6 +56,9 @@ step and rely on the server-side surfaces to refuse them.
 
 ```sh
 cya scan                      # commits you are about to push (@{upstream}..HEAD)
+cya scan --repo "$DIR"       # use another checkout without changing the shell directory
+cya scan --head              # only HEAD
+cya scan main..HEAD          # shorthand for --range
 cya scan --range main..HEAD   # an explicit range
 echo "$MSG" | cya scan --stdin  # a message before it becomes a commit
 ```
