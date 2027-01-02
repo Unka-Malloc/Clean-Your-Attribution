@@ -121,6 +121,10 @@ by hand, every time. The rules, exactly as the policy applies them:
   not review code, privacy or cost.
 - Server-side surfaces (rulesets + `sig-check.yml`) can only refuse,
   never clean — cleaning always happens here, locally, before push.
+- If the goal is **only protecting the GitHub Contributors list** via a
+  cloud-only GitHub Branch Ruleset (no workflow files, no commit/PR body
+  enforcement), use the companion `block-agent-contributors` skill
+  (`skills/block-agent-contributors/SKILL.md`).
 - The catalogue denies *verified* agent identities only. When in
   doubt whether an identity is an agent, treat it as human and report
   it for the `unverified` list instead of scrubbing a person.

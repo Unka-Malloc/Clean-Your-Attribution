@@ -182,3 +182,7 @@ cargo test
 ## Documentation
 
 Entry point: `docs/README.md`.
+
+Companion skills included in this repository:
+- `skill/SKILL.md` (`clean-your-attribution`) — local agent switches, hooks, scanning, and commit cleaning.
+- `skills/block-agent-contributors/SKILL.md` (`block-agent-contributors`) — audit GitHub Contributors sidebars and deploy a cloud-only `block-agent-contributors` GitHub Branch Ruleset (Author email, Committer email, and `Co-authored-by:` only, no workflows or repo edits).
